@@ -54,8 +54,18 @@ internal class OfficialReleaseRepository(private val context: Context, private v
 
     private suspend fun fetchRelease(requestedVersion: String? = null): JSONObject {
         require(requestedVersion == null || ComponentVersion.supported(requestedVersion))
-        val release = requestedVersion?.let { json("https://api.github.com/repos/$repo/releases/tags/v$it") }
-            ?: if (includePreviews) latestPreviewRelease() else latestStableRelease()
+        val release = withMetadataFallback({
+            requestedVersion?.let { json("https://api.github.com/repos/$repo/releases/tags/v$it") }
+                ?: if (includePreviews) latestPreviewRelease() else latestStableRelease()
+        }) {
+            val releases = JSONArray(jsonText(UPSTREAM_RELEASE_FEED))
+            val candidates = releaseCandidates(releases).filter {
+                if (requestedVersion != null) it.getString("tag_name").removePrefix("v") == requestedVersion
+                else includePreviews || isStableRelease(it)
+            }
+            newestRelease(candidates) ?: throw LocalizedArgumentException(AppText.get(
+                if (requestedVersion == null) R.string.upstream_no_stable else R.string.upstream_version_unavailable))
+        }
         requireLocalized(!release.getBoolean("draft") &&
             (requestedVersion != null || includePreviews || !release.getBoolean("prerelease"))) { AppText.get(R.string.upstream_invalid) }
         val tag = release.getString("tag_name")
@@ -72,7 +82,10 @@ internal class OfficialReleaseRepository(private val context: Context, private v
         var commit = ""
         if (component == "astrbot") {
             // Resolve the tag to an immutable commit, rather than downloading a moving branch.
-            commit = json("https://api.github.com/repos/$repo/commits/$tag").getString("sha")
+            commit = withMetadataFallback({ json("https://api.github.com/repos/$repo/commits/$tag").getString("sha") }) {
+                val refs = metadataBytes("https://github.com/$repo.git/info/refs?service=git-upload-pack")
+                resolveTag(refs, tag) ?: throw LocalizedArgumentException(AppText.get(R.string.upstream_version_unavailable))
+            }
             files.put(JSONObject().put("name", "source.zip").put("url", "https://codeload.github.com/$repo/zip/$commit")
                 .put("bytes", 0).put("sha256", ""))
             files.put(asset("AstrBot-v$version-dashboard.zip"))
@@ -87,12 +100,10 @@ internal class OfficialReleaseRepository(private val context: Context, private v
         val candidates = mutableListOf<JSONObject>()
         for (page in 1..5) {
             val releases = JSONArray(jsonText("https://api.github.com/repos/$repo/releases?per_page=20&page=$page"))
-            candidates += (0 until releases.length()).mapNotNull(releases::optJSONObject).filter {
-                !it.optBoolean("draft", true) && ComponentVersion.supported(it.optString("tag_name").removePrefix("v"))
-            }
+            candidates += releaseCandidates(releases)
             if (releases.length() < 20) break
         }
-        return candidates.maxWithOrNull { a, b -> compareVersions(a.getString("tag_name").removePrefix("v"), b.getString("tag_name").removePrefix("v")) }
+        return newestRelease(candidates)
             ?: throw LocalizedArgumentException(AppText.get(R.string.upstream_no_stable))
     }
 
@@ -143,6 +154,15 @@ internal class OfficialReleaseRepository(private val context: Context, private v
         validate(release, component)
         require(release.getString("id") == id)
         require(includePreviews || !release.optBoolean("prerelease", ComponentVersion.preview(release.getString("version"))))
+        downloadRelease(release, updates, progress)
+    }
+
+    internal suspend fun downloadVersion(version: String?, updates: UpdateRepository, progress: (String) -> Unit): UpdateInfo = withContext(Dispatchers.IO) {
+        progress(AppText.get(R.string.upstream_checking, label))
+        downloadRelease(fetchRelease(version), updates, progress)
+    }
+
+    private suspend fun downloadRelease(release: JSONObject, updates: UpdateRepository, progress: (String) -> Unit): UpdateInfo {
         DurableFiles.delete(work); check(work.mkdirs())
         try {
             val files = release.getJSONArray("files")
@@ -154,28 +174,35 @@ internal class OfficialReleaseRepository(private val context: Context, private v
                 // for independent verification during preparation/install, pinned to the commit.
                 if (entry.getString("sha256").isEmpty()) entry.put("sha256", hash).put("bytes", target.length())
             }
-            updates.prepareOfficial(release, File(work, "package.zip"), File(work, "dashboard.zip"), progress)
+            return updates.prepareOfficial(release, File(work, "package.zip"), File(work, "dashboard.zip"), progress)
         } finally { DurableFiles.delete(work) }
     }
 
     private suspend fun json(url: String): JSONObject = JSONObject(jsonText(url))
 
-    private suspend fun jsonText(url: String): String = response(url) { response ->
-        requireLocalized(response.isSuccessful) { AppText.get(R.string.upstream_error) }
+    private suspend fun jsonText(url: String): String = metadataBytes(url).toString(Charsets.UTF_8)
+
+    private suspend fun metadataBytes(url: String): ByteArray = response(url) { response ->
         val body = requireNotNull(response.body)
-        require(body.contentLength() <= 1024 * 1024)
-        val text = body.byteStream().use { input ->
+        require(body.contentLength() <= MAX_METADATA)
+        body.byteStream().use { input ->
             val output = java.io.ByteArrayOutputStream()
             val buffer = ByteArray(8192)
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val n = input.read(buffer); if (n < 0) break
-                require(output.size() + n <= 1024 * 1024)
+                require(output.size() + n <= MAX_METADATA)
                 output.write(buffer, 0, n)
             }
-            output.toString("UTF-8")
+            output.toByteArray()
         }
-        text
+    }
+
+    private suspend fun <T> withMetadataFallback(primary: suspend () -> T, fallback: suspend () -> T): T = try {
+        primary()
+    } catch (failure: UpdateRequestFailure) {
+        if (failure.status !in setOf(null, 403, 429) && failure.status !in 500..599) throw failure
+        fallback()
     }
 
     private suspend fun downloadFile(entry: JSONObject, target: File, progress: (String) -> Unit): String = response(entry.getString("url"), "download") { response ->
@@ -216,9 +243,12 @@ internal class OfficialReleaseRepository(private val context: Context, private v
         var current = url.toHttpUrl()
         repeat(6) {
             require(current.isHttps && current.username.isEmpty() && current.password.isEmpty() &&
-                current.host in setOf("api.github.com", "github.com", "codeload.github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"))
-            val call = client.newCall(Request.Builder().url(current).header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "AstrBot-for-Android").header("Accept-Encoding", "identity").build())
+                (current.host in setOf("api.github.com", "github.com", "codeload.github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com") ||
+                    phase == "metadata" && current.toString() == UPSTREAM_RELEASE_FEED))
+            val request = Request.Builder().url(current).header("User-Agent", "AstrBot-for-Android")
+            if (current.host == "api.github.com") request.header("Accept", "application/vnd.github+json")
+            if (phase == "download") request.header("Accept-Encoding", "identity")
+            val call = client.newCall(request.build())
             val cancellation = launch(start = CoroutineStart.UNDISPATCHED) { try { awaitCancellation() } finally { call.cancel() } }
             try {
                 call.execute().use { response ->
@@ -240,7 +270,38 @@ internal class OfficialReleaseRepository(private val context: Context, private v
 
     companion object {
         const val MAX_PACKAGE = 256L * 1024 * 1024
+        private const val MAX_METADATA = 4 * 1024 * 1024
+        private const val UPSTREAM_RELEASE_FEED = "https://api.soulter.top/releases"
         private val VERSION = Regex("[0-9]{1,5}\\.[0-9]{1,5}\\.[0-9]{1,5}")
+        private val COMMIT = Regex("[a-f0-9]{40}")
+
+        internal fun resolveTag(refs: ByteArray, tag: String): String? {
+            val ref = "refs/tags/$tag"
+            var offset = 0
+            var direct: String? = null
+            while (offset + 4 <= refs.size) {
+                val size = String(refs, offset, 4, Charsets.US_ASCII).toIntOrNull(16) ?: return null
+                if (size == 0) { offset += 4; continue }
+                if (size < 4 || size > refs.size - offset) return null
+                val line = String(refs, offset + 4, size - 4, Charsets.UTF_8).substringBefore('\u0000').trimEnd('\n')
+                val hash = line.substringBefore(' ')
+                if (COMMIT.matches(hash)) when (line.substringAfter(' ')) {
+                    "$ref^{}" -> return hash
+                    ref -> direct = hash
+                }
+                offset += size
+            }
+            return direct
+        }
+
+        private fun releaseCandidates(releases: JSONArray): List<JSONObject> =
+            (0 until releases.length()).mapNotNull(releases::optJSONObject).filter {
+                !it.optBoolean("draft", true) && ComponentVersion.supported(it.optString("tag_name").removePrefix("v"))
+            }
+
+        private fun newestRelease(releases: List<JSONObject>) = releases.maxWithOrNull { a, b ->
+            compareVersions(a.getString("tag_name").removePrefix("v"), b.getString("tag_name").removePrefix("v"))
+        }
         internal fun isStableRelease(release: JSONObject): Boolean =
             !release.optBoolean("draft", true) && !release.optBoolean("prerelease", true) &&
                 release.optString("tag_name").removePrefix("v").matches(VERSION)
@@ -273,7 +334,7 @@ internal class OfficialReleaseRepository(private val context: Context, private v
                 val source = component == "astrbot" && index == 0
                 val name = if (source) "source.zip" else "AstrBot-v$version-dashboard.zip"
                 val url = if (source) {
-                    val commit = value.getString("commit"); require(commit.matches(Regex("[a-f0-9]{40}")))
+                    val commit = value.getString("commit"); require(commit.matches(COMMIT))
                     "https://codeload.github.com/$repo/zip/$commit"
                 } else "https://github.com/$repo/releases/download/v$version/$name"
                 require(entry.getString("name") == name && entry.getString("url") == url)

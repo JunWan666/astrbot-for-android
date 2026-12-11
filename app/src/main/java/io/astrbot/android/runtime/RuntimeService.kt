@@ -30,7 +30,7 @@ class RuntimeService : Service() {
             "start", "restart", "stop" -> (service ?: ServiceId.ASTRBOT) == target
             "initialize", "reconcile", "backup", "backup-apk", "restore", "export-backup", "share-backup", "apply-backup",
             "apply-update", "rollback", "apply-runtime", "rollback-runtime", "repair-runtime", "repair-environment",
-            "update-online", "desktop-install" -> true
+            "update-online", "update-from-dashboard", "desktop-install" -> true
             else -> false
         }
     }
@@ -52,6 +52,22 @@ class RuntimeService : Service() {
             }
         }
         controller = RuntimeController(this, scope)
+        scope.launch {
+            val requests = DashboardUpdates(this@RuntimeService)
+            runCatching { requests.interruptPrevious() }
+            val readiness = RuntimeStore.state.map { state ->
+                state.busy to state.platformObservationNonce.takeIf { state.services.getValue(ServiceId.ASTRBOT).desiredRunning }
+            }.distinctUntilChanged()
+            requests.changes().combine(readiness) { _, state -> state }.collect { (busy, nonce) ->
+                if (busy) return@collect
+                val task = runCatching { requests.claim(nonce) }.getOrNull() ?: return@collect
+                try {
+                    command(this@RuntimeService, "update-from-dashboard", updateId = task.id)
+                } catch (_: Exception) {
+                    runCatching { requests.interrupted(task) }
+                }
+            }
+        }
         BackgroundRecovery.runtimeCreated()
         scope.launch {
             RuntimeStore.state.combine(NetworkConnectivity.observe(applicationContext)) { state, network -> state to network }
@@ -131,6 +147,10 @@ class RuntimeService : Service() {
         operations[operation] = Operation(action, id)
         operation.invokeOnCompletion {
             operations.remove(operation)
+            if (action == "update-from-dashboard") runCatching {
+                val requests = DashboardUpdates(this)
+                requests.running(intent?.getStringExtra("updateId"))?.let(requests::interrupted)
+            }
             intent?.removeExtra("sshPassword")
             intent?.removeExtra("taskCommand")
             RuntimeStore.endRequest(requestId)

@@ -230,13 +230,15 @@ class UpdateRepository(private val context: Context, private val component: Stri
         val mirror = File(directory, "requirements.txt")
         try {
             requirements.copyTo(mirror, overwrite = true)
-            File(staged, "astrbot/core/utils/migra_helper.py").copyTo(File(directory, "migra_helper.py"), overwrite = true)
-            context.assets.open("runtime/astrbot_update_compat.py").use { input -> File(directory, "astrbot_update_compat.py").outputStream().use { input.copyTo(it) } }
+            val project = File(staged, "pyproject.toml")
+            if (project.isFile) {
+                require(project.length() <= 1024 * 1024)
+                project.copyTo(File(directory, project.name), overwrite = true)
+            }
             val script = context.assets.open("runtime/check_update_dependencies.py").bufferedReader().use { it.readText() }
             val result = BootstrapRuntime(context).execute("/opt/astrbot-venv/bin/python", "-c", script,
-                "/manager/update-validation/requirements.txt", "/manager/update-validation/migra_helper.py", timeoutSeconds = 60)
+                "/manager/update-validation/requirements.txt", "/manager/update-validation/pyproject.toml", timeoutSeconds = 60)
             if (result.exitCode != 0) RuntimeStore.log(context, LogCategory.RUNTIME).append(result.output.takeLast(5000))
-            requireLocalized(result.exitCode != 2) { AppText.get(R.string.upstream_migration_error) }
             requireLocalized(result.exitCode == 0) { AppText.get(R.string.upstream_dependency_error) }
         } finally { DurableFiles.delete(directory) }
     }

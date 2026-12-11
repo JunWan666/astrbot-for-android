@@ -793,7 +793,7 @@
     <string name="ui_service_startup_canceled" formatted="false">"服务启动已取消"</string>
     <string name="ui_the_new_program_exited_unexpectedly_after_startup_rolling_back" formatted="false">"新程序启动后异常退出，正在回退"</string>
     <string name="ui_new_program_data_migration_failed_restoring_the_previous_program" formatted="false">"新程序数据迁移失败，正在恢复旧程序及对应数据"</string>
-    <string name="ui_this_migration_state_cannot_be_verified_yet_use_a" formatted="false">"新程序迁移状态暂不支持验证，请使用已验证的版本组合"</string>
+    <string name="ui_this_migration_state_cannot_be_verified_yet_use_a" formatted="false">"未能验证新版 AstrBot 的启动和数据迁移结果，正在恢复更新前的程序与数据。"</string>
     <string name="ui_local_port_is_in_use_stop_the_service_using">"本机端口 %1$s 已被占用，请先停止占用端口的服务"</string>
     <string name="component_astrbot" translatable="false">AstrBot</string>
 

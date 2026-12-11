@@ -1,12 +1,11 @@
-"""Observe reviewed migration implementations without changing their return/exception behavior."""
-import functools
+"""Launch AstrBot under the Android manager and report startup results."""
 import json
 import os
 from pathlib import Path
 import runpy
 import sys
 import uuid
-from astrbot_update_compat import install_dashboard_setup_status, migration_supported
+from astrbot_update_compat import install_dashboard_setup_status, observe_startup
 
 from astrbot_instance import AstrBotInstance, InstanceBlocked, configured_endpoint
 
@@ -60,49 +59,11 @@ log_policy = install_log_limits()
 restart_policy = install_restart(__version__, lambda: record("restart-requested", __version__))
 record("pending", __version__)
 
-original = getattr(core_lifecycle, "migra", None)
-if migration_supported(original):
-    migration_active = False
-    migration_failed = False
-    upstream_logger = original.__globals__["logger"]
+observe_startup(core_lifecycle, lambda phase: record(phase, __version__))
+if os.environ.get("ASTRBOT_MANAGER_OWNED_SERVICE") == "1":
+    from dashboard_update import install as install_dashboard_update
 
-    class MigrationLogger:
-        def __getattr__(self, name):
-            function = getattr(upstream_logger, name)
-            if name not in ("error", "exception", "critical"):
-                return function
-
-            def observe_error(*args, **kwargs):
-                global migration_failed
-                if migration_active:
-                    migration_failed = True
-                    record("failed", __version__)
-                return function(*args, **kwargs)
-
-            return observe_error
-
-    # The pinned helper catches several migration errors itself. Observe its structured
-    # error calls before log-level filtering; do not infer migration success from stdout.
-    original.__globals__["logger"] = MigrationLogger()
-
-    @functools.wraps(original)
-    async def observed_migration(*args, **kwargs):
-        global migration_active, migration_failed
-        migration_active = True
-        try:
-            result = await original(*args, **kwargs)
-        except BaseException:
-            migration_failed = True
-            record("failed", __version__)
-            raise
-        finally:
-            migration_active = False
-        record("failed" if migration_failed else "passed", __version__)
-        return result
-
-    core_lifecycle.migra = observed_migration
-else:
-    record("unsupported", __version__)
+    install_dashboard_update(nonce)
 
 sys.argv[0] = "/opt/astrbot/main.py"
 runpy.run_path(sys.argv[0], run_name="__main__")

@@ -42,6 +42,9 @@
     <string name="upstream_download_failed">Official download interrupted or verification failed. Retry; the installed program was kept.</string>
     <string name="upstream_downloading_unknown">Downloading %1$s: %2$d MB received (total size unavailable)</string>
     <string name="upstream_size_unknown">Size available during download</string>
-    <string name="upstream_migration_error">The new AstrBot migration implementation is not supported yet. The installed program was preserved. Update the manager before retrying.</string>
+    <string name="upstream_version_unavailable">The selected version was not found in the official release source. Refresh the version list and try again.</string>
+    <string name="upstream_web_interrupted">The update was interrupted. Check the manager logs and retry after recovery completes.</string>
+    <string name="upstream_web_use_settings">This installation uses a custom update catalog. Open the manager settings to update.</string>
+    <string name="upstream_web_complete">AstrBot was updated to v%1$s.</string>
     <string name="backup_no_selected_data">No selected data was found. Configure the component first or choose other contents.</string>
 </resources>

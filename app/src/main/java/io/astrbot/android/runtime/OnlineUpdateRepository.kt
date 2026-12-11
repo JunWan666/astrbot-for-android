@@ -190,6 +190,11 @@ internal class OnlineUpdateRepository(
         prepared
     }
 
+    suspend fun downloadDashboardSelection(version: String?, updates: UpdateRepository, progress: (String) -> Unit): UpdateInfo {
+        val repository = upstream ?: throw io.astrbot.android.LocalizedStateException(AppText.get(R.string.upstream_web_use_settings))
+        return repository.downloadVersion(version, updates, progress)
+    }
+
     private fun verify(envelope: JSONObject, commitSequence: Boolean): Catalog {
         require(envelope.toString().length <= MAX_CATALOG)
         val bytes = Base64.decode(envelope.getString("payload"), Base64.NO_WRAP)

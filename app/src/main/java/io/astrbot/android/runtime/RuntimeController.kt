@@ -299,6 +299,10 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                         terminalSessionId: Long? = null, desktopLan: Boolean = false, desktopLanPort: Int = 6082, backupSelectionMask: Int = 1, logCategory: String? = null,
                         taskId: String? = null, taskName: String? = null, taskDirectory: String? = null, taskCommand: String? = null) = commands.withLock {
         val diagnosticSnapshot = RuntimeStore.state.value
+        val dashboardUpdates = if (action == "update-from-dashboard") DashboardUpdates(context) else null
+        val dashboardTask = dashboardUpdates?.running(updateId)
+        if (dashboardUpdates != null && (dashboardTask == null || dashboardTask.nonce != diagnosticSnapshot.platformObservationNonce)) return@withLock
+        val onlineUpdate = action in setOf("check-update", "download-update", "update-online", "update-from-dashboard")
         var resumeSsh = false
         var resumeBots = emptyList<ServiceId>()
         val readOnlyCheck = action in setOf("export-diagnostics", "share-diagnostics", "check-environment")
@@ -608,12 +612,20 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                     updateState { it.copy(availableUpdate = result.candidate, latestUpdate = result.latest, notice = result.message,
                         componentCheckSerial = it.componentCheckSerial + 1) }
                 }
-                "download-update", "update-online" -> {
-                    onlineUpdates.download(requireNotNullLocalized(updateId) { AppText.get(R.string.ui_check_for_updates_first) }, updates) { phase -> updateState { it.copy(phase = phase) } }
-                    if (action == "update-online") {
+                "download-update", "update-online", "update-from-dashboard" -> {
+                    val progress: (String) -> Unit = { phase ->
+                        updateState { it.copy(phase = phase) }
+                        if (dashboardTask != null) dashboardUpdates.progress(dashboardTask, "preparing", 0, phase)
+                    }
+                    val prepared = if (dashboardTask != null) onlineUpdates.downloadDashboardSelection(dashboardTask.requestedVersion, updates, progress)
+                        else onlineUpdates.download(requireNotNullLocalized(updateId) { AppText.get(R.string.ui_check_for_updates_first) }, updates, progress)
+                    if (action != "download-update") {
                         resumeSsh = true
                         pauseExternalServices()
-                        updatePrograms(false)
+                        updatePrograms(false) { phase ->
+                            if (dashboardTask != null) dashboardUpdates.progress(dashboardTask, "applying", 80, phase)
+                        }
+                        if (dashboardTask != null) dashboardUpdates.complete(dashboardTask, AppText.get(R.string.upstream_web_complete, prepared.version))
                     } else updateState { it.copy(notice = AppText.get(R.string.ui_update_package_downloaded_and_verified_review_release_notes_before)) }
                 }
                 "apply-update", "rollback" -> updatePrograms(action == "rollback")
@@ -637,17 +649,18 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                 AppText.get(R.string.ui_services_did_not_become_ready_after_import_recovery_of)
                 else if (action == "repair-environment") AppText.get(R.string.repair_timeout)
                 else if (action in setOf("prepare-update", "clear-update-import")) AppText.get(R.string.upstream_import_read_timeout)
-                else if (action in setOf("apply-update", "rollback", "apply-runtime", "rollback-runtime", "repair-runtime", "update-online"))
+                else if (action in setOf("apply-update", "rollback", "apply-runtime", "rollback-runtime", "repair-runtime", "update-online", "update-from-dashboard"))
                 AppText.get(R.string.ui_the_new_version_did_not_become_ready_recovery_of)
                 else AppText.get(R.string.ui_webui_readiness_timed_out_process_monitoring_continues_view_logs)
             val problem = OperationProblem.failed(action, RuntimeStore.state.value.phase, message, timeout = true)
             event(problem.json().toString())
             updateState { it.copy(error = problem.summary, problem = problem) }
+            if (dashboardTask != null) dashboardUpdates.fail(dashboardTask, message)
         } catch (failure: DesktopInstallStopped) {
             updateState { it.copy(notice = AppText.get(R.string.desktop_transfer_stopped), phase = AppText.get(R.string.desktop_transfer_stopped)) }
         } catch (failure: CancellationException) { throw failure }
         catch (failure: Exception) {
-            if (action in setOf("check-update", "download-update", "update-online"))
+            if (onlineUpdate)
                 event(UpdateNetworkDiagnostics.record(action, failure))
             val message = if (action.startsWith("desktop-")) failure.userFacingMessage() ?: AppText.get(R.string.desktop_operation_failed)
             else if (action.startsWith("cpolar-")) failure.userFacingMessage() ?: AppText.get(R.string.cpolar_operation_error)
@@ -661,7 +674,7 @@ class RuntimeController(private val context: Context, private val scope: Corouti
             else if (action in setOf("prepare-update", "clear-update-import")) failure.userFacingMessage()
                 ?: AppText.get(R.string.upstream_import_could_not_read)
             else if (action == "apply-update") failure.userFacingMessage() ?: AppText.get(R.string.upstream_install_failed)
-            else if (action in setOf("check-update", "download-update", "update-online")) when (failure) {
+            else if (onlineUpdate) when (failure) {
                 is java.io.IOException -> UpdateNetworkDiagnostics.message(failure) ?: AppText.get(R.string.ui_the_update_connection_was_interrupted_or_the_server_is)
                 is org.json.JSONException, is java.security.GeneralSecurityException -> AppText.get(R.string.ui_cannot_verify_the_update_catalog_or_package_check_for)
                 else -> failure.userFacingMessage()
@@ -685,6 +698,7 @@ class RuntimeController(private val context: Context, private val scope: Corouti
             event("operation-failure types=" + generateSequence<Throwable>(failure) { it.cause }.take(6)
                 .joinToString(" -> ") { it.javaClass.name } + "\n" + failure.stackTrace.take(12).joinToString("\n"))
             updateState { it.copy(error = problem.summary, problem = problem) }
+            if (dashboardTask != null) dashboardUpdates.fail(dashboardTask, message)
         } finally {
             withContext(NonCancellable) {
                 for (serviceId in resumeBots.filter { preferences.getBoolean("desired_${it.name}", false) }) runCatching { supervisors.getValue(serviceId).start() }.onFailure {
@@ -894,11 +908,11 @@ class RuntimeController(private val context: Context, private val scope: Corouti
         }
     }
 
-    private suspend fun updatePrograms(rollback: Boolean) {
+    private suspend fun updatePrograms(rollback: Boolean, report: (String) -> Unit = {}) {
         install()
         checkLocalized(RuntimeStore.state.value.componentsReady) { AppText.get(R.string.ui_initialize_the_complete_runtime_first) }
         withContext(Dispatchers.IO) { backups.checkAutomaticCapacity() }
-        val progress: (String) -> Unit = { phase -> updateState { it.copy(phase = phase) }; event(phase) }
+        val progress: (String) -> Unit = { phase -> updateState { it.copy(phase = phase) }; event(phase); report(phase) }
         val restoreData = if (rollback) updates.prepareRollback(progress) else { updates.verifyPrepared(progress); null }
         if (!rollback) configuration.requireValidDashboard()
         val versions = withContext(Dispatchers.IO) { InstalledVersions.read(context) }

@@ -1,30 +1,99 @@
-"""Keep manager adaptations scoped to reviewed upstream implementations."""
+"""Observe upstream startup and preserve password setup for browser clients."""
 import functools
 import hashlib
 import inspect
-from pathlib import Path
-
-# Reviewed official migra_helper.py in 4.29.1, 4.29.3/4.29.4 and 4.30.0 alpha.1/beta.1.
-# The new agent migration propagates failures; remaining caught errors still pass
-# through this module's logger and are observed by launch_astrbot.py.
-# Unknown migration implementations must be reviewed before claiming rollback-safe success.
-MIGRATION_SOURCES = frozenset((
-    "00b541015b55780dd9e2bd3760b0b85d4ad929fdac65f6166b71f4fa0eb4bb70",
-    "a117961dee7288ea57d4715979a4b8bfaa76be9addda9175ef619bf4550093fb",
-    "aa49d497277e5b6d796f60c275b1f655e229e22270c2ce7344051ae5348d8be1",
-))
+import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 
-def migration_source_supported(path):
-    path = Path(path)
-    return path.is_file() and path.stat().st_size <= 1024 * 1024 and hashlib.sha256(path.read_bytes()).hexdigest() in MIGRATION_SOURCES
+def observe_startup(core_lifecycle, record):
+    lifecycle = getattr(core_lifecycle, "AstrBotCoreLifecycle", None)
+    initialize = getattr(lifecycle, "initialize", None)
+    if not inspect.iscoroutinefunction(initialize):
+        record("unsupported")
+        return
 
+    observation = ContextVar("astrbot_startup_observation", default=None)
+    in_migration = ContextVar("astrbot_migration_active", default=False)
 
-def migration_supported(function):
-    if not inspect.iscoroutinefunction(function) or function.__module__ != "astrbot.core.utils.migra_helper":
-        return False
-    source = inspect.getsourcefile(function)
-    return source is not None and "logger" in function.__globals__ and migration_source_supported(source)
+    def failed():
+        state = observation.get()
+        if state is not None and state["active"] and not state["failed"]:
+            state["failed"] = True
+            record("failed")
+
+    class MigrationErrors(logging.Filter):
+        def filter(self, entry):
+            path = entry.pathname.replace("\\", "/")
+            if entry.levelno >= logging.ERROR and (
+                in_migration.get() or "/astrbot/core/db/migration/" in path
+                or path.endswith("/astrbot/core/utils/migra_helper.py")
+            ):
+                failed()
+            return True
+
+    @contextmanager
+    def during_migration():
+        token = in_migration.set(True)
+        try:
+            yield
+        except BaseException:
+            failed()
+            raise
+        finally:
+            in_migration.reset(token)
+
+    migrate = getattr(core_lifecycle, "migra", None)
+    if callable(migrate):
+        upstream_logger = getattr(migrate, "__globals__", {}).get("logger")
+        if upstream_logger is not None:
+            class MigrationLogger:
+                def __getattr__(self, name):
+                    function = getattr(upstream_logger, name)
+                    if name not in ("error", "exception", "critical"):
+                        return function
+
+                    def observe_error(*args, **kwargs):
+                        if in_migration.get():
+                            failed()
+                        return function(*args, **kwargs)
+
+                    return observe_error
+
+            migrate.__globals__["logger"] = MigrationLogger()
+
+        if inspect.iscoroutinefunction(migrate):
+            @functools.wraps(migrate)
+            async def observed_migration(*args, **kwargs):
+                with during_migration():
+                    return await migrate(*args, **kwargs)
+
+            core_lifecycle.migra = observed_migration
+        else:
+            core_lifecycle.migra = during_migration()(migrate)
+
+    @functools.wraps(initialize)
+    async def observed_initialize(*args, **kwargs):
+        state = {"active": True, "failed": False}
+        token = observation.set(state)
+        logger = logging.getLogger("astrbot")
+        migration_errors = MigrationErrors()
+        logger.addFilter(migration_errors)
+        try:
+            result = await initialize(*args, **kwargs)
+        except BaseException:
+            failed()
+            raise
+        finally:
+            logger.removeFilter(migration_errors)
+            state["active"] = False
+            observation.reset(token)
+        if not state["failed"]:
+            record("passed")
+        return result
+
+    lifecycle.initialize = observed_initialize
 
 
 # AuthService.setup_status in the reviewed 4.29.3/4.29.4 and 4.30.0 alpha.1/beta.1
