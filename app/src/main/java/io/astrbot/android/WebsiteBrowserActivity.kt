@@ -17,6 +17,10 @@ import androidx.lifecycle.Lifecycle
 
 /** User pages have no access to runtime credentials. */
 class WebsiteBrowserActivity : LocalizedActivity() {
+    companion object {
+        internal const val EXTRA_PAGE_URL = "pageUrl"
+    }
+
     private lateinit var browser: WebView
     private lateinit var scale: BrowserScale
     private lateinit var address: TextView
@@ -35,6 +39,9 @@ class WebsiteBrowserActivity : LocalizedActivity() {
         allowAppLinks = !harness
         hideQuery = harness
         val bookmark = (if (harness) io.astrbot.android.runtime.HarnessStore.entryUrl?.let { WebsiteBookmark("extension-harness","DeepSeek Harness",it) }
+            else if (intent.hasExtra(EXTRA_PAGE_URL)) runCatching {
+                WebsiteBookmark("webui-link", "", WebsiteBookmarks.normalize(requireNotNull(intent.getStringExtra(EXTRA_PAGE_URL))))
+            }.getOrNull()
             else WebsiteBookmarks(this).read().firstOrNull { it.id == intent.getStringExtra("bookmarkId") })
             ?: run { finish(); return }
         scale = BrowserScale(this, "website-${bookmark.id}", defaultPercent = if (harness) 75 else 50)

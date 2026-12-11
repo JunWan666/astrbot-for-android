@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.view.PixelCopy
 import android.view.ViewGroup
 import android.view.View
@@ -64,6 +65,7 @@ class WebUiActivity : LocalizedActivity() {
     private var targetRoute = "providers"
     private var pendingModelSettings = false
     private var chooser: ValueCallback<Array<Uri>>? = null
+    private var popup: WebView? = null
     private var chooseMultiple = false
     private var pendingDownload: String? = null
     private var pendingExportToken: String? = null
@@ -164,7 +166,7 @@ class WebUiActivity : LocalizedActivity() {
             settings.allowFileAccess = false
             settings.allowContentAccess = false
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            settings.setSupportMultipleWindows(false)
+            settings.setSupportMultipleWindows(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -172,7 +174,7 @@ class WebUiActivity : LocalizedActivity() {
                         if (request.isForMainFrame && request.url.toString().substringBefore('#') != view.url?.substringBefore('#')) beginNavigation()
                         return false
                     }
-                    if (request.isForMainFrame && request.hasGesture() && request.url.scheme in setOf("https", "http")) openExternal(request.url.toString())
+                    if (request.isForMainFrame && request.hasGesture()) openWebsite(request.url.toString())
                     return true
                 }
                 override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
@@ -216,6 +218,11 @@ class WebUiActivity : LocalizedActivity() {
                 }
             }
             webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {
+                    if (!isUserGesture || !endpoint.acceptsNavigation(view.url.orEmpty())) return false
+                    return forwardPopup(resultMsg)
+                }
+
                 override fun onProgressChanged(view: WebView, value: Int) {
                     this@WebUiActivity.progress.progress = value
                     this@WebUiActivity.progress.visibility = if (value == 100) android.view.View.GONE else android.view.View.VISIBLE
@@ -624,6 +631,56 @@ class WebUiActivity : LocalizedActivity() {
         client.dispatcher.executorService.shutdown()
         Toast.makeText(this@WebUiActivity, if (result.isSuccess) AppText.get(R.string.ui_file_saved) else AppText.get(R.string.ui_download_incomplete_please_retry), Toast.LENGTH_LONG).show()
     }
+    private fun openWebsite(url: String) {
+        if (Uri.parse(url).scheme !in setOf("http", "https")) return
+        val page = runCatching { WebsiteBookmarks.normalize(url) }.getOrNull() ?: return
+        startActivity(Intent(this, WebsiteBrowserActivity::class.java).putExtra(WebsiteBrowserActivity.EXTRA_PAGE_URL, page))
+    }
+
+    private fun forwardPopup(message: Message): Boolean {
+        val transport = message.obj as? WebView.WebViewTransport ?: return false
+        if (popup != null) return false
+        val child = WebView(this)
+        popup = child
+        child.settings.apply {
+            blockNetworkLoads = true
+            allowFileAccess = false
+            allowContentAccess = false
+        }
+        fun forward(url: String) {
+            if (url == "about:blank" || popup !== child) return
+            webView.post {
+                if (popup !== child) return@post
+                closePopup()
+                if (endpoint.acceptsNavigation(url)) {
+                    beginNavigation()
+                    webView.loadUrl(url)
+                } else openWebsite(url)
+            }
+        }
+        child.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                if (request.isForMainFrame) forward(request.url.toString())
+                return true
+            }
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) { url?.let(::forward) }
+        }
+        lifecycleScope.launch {
+            delay(3000)
+            if (popup === child) closePopup()
+        }
+        transport.webView = child
+        message.sendToTarget()
+        return true
+    }
+
+    private fun closePopup() {
+        val child = popup ?: return
+        popup = null
+        child.stopLoading()
+        child.destroy()
+    }
+
     private fun openExternal(url: String) {
         Toast.makeText(this, AppText.get(R.string.ui_you_may_need_to_sign_in_separately_in_the), Toast.LENGTH_SHORT).show()
         runCatching { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
@@ -638,6 +695,7 @@ class WebUiActivity : LocalizedActivity() {
         super.onSaveInstanceState(outState)
     }
     override fun onDestroy() {
+        closePopup()
         chooser?.onReceiveValue(null)
         if (isFinishing && pendingExportToken != null) {
             val cache = exportCache
