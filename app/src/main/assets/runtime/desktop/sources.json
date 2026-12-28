@@ -1,12 +1,24 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "ubuntuVersion": "24.04",
   "architecture": "arm64",
   "packages": ["xvfb", "xauth", "fluxbox", "feh", "x11vnc", "novnc", "websockify", "dbus-x11", "fonts-wqy-zenhei", "tmux", "x11-utils", "build-essential", "python3", "curl", "ca-certificates"],
   "qq": {
-    "version": "3.2.34-53644",
-    "url": "https://qqdl.gtimg.cn/qqfile/QQNT/9.9.36/beta/9ee04bef/linuxqq_3.2.34-53644_arm64.deb",
-    "bytes": 207538924,
-    "sha256": "181b895cb573548e396e54bb0548cca92ffdc1b1a4b018fa4551bb062385fdca"
+    "defaultVersion": "3.2.34-53644",
+    "versions": [
+      {
+        "version": "3.2.34-53644",
+        "mirror": "https://github.com/a1515333102/QQ-Releases/releases/download/9.9.36%2B3.2.34/QQ_3.2.34_260924_arm64_01.deb",
+        "bytes": 207538924,
+        "sha256": "181b895cb573548e396e54bb0548cca92ffdc1b1a4b018fa4551bb062385fdca"
+      },
+      {
+        "version": "3.2.36-55723",
+        "official": "https://qqdl.gtimg.cn/qqfile/QQNTV2/9.9.38/release/1f13231a/QQ_3.2.36_261216_arm64_01.deb",
+        "mirror": "https://github.com/a1515333102/QQ-Releases/releases/download/9.9.38%2B3.2.36-261216-4bf75e37/QQ_3.2.36_261216_arm64_01.deb",
+        "bytes": 210318640,
+        "sha256": "d523b00a52fb8cc81cf40700943fa51dd57b925c2210fda80de5ebdfa364d167"
+      }
+    ]
   }
 }

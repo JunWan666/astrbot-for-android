@@ -62,6 +62,7 @@ class DesktopActivity : LocalizedActivity() {
         val manager by RuntimeStore.state.collectAsStateWithLifecycle()
         val transfer by DesktopInstallStore.state.collectAsStateWithLifecycle()
         val repository = remember { DesktopRepository(this) }
+        var choice by remember { mutableStateOf(repository.qqChoice()) }
         val owner = LocalLifecycleOwner.current
         val lifecycleState by owner.lifecycle.currentStateAsState()
         val scope = rememberCoroutineScope()
@@ -171,8 +172,9 @@ class DesktopActivity : LocalizedActivity() {
                                 runCatching { when (action) { "pause" -> DesktopInstallStore.pause(); "resume" -> DesktopInstallStore.resume(); else -> DesktopInstallStore.stop() } }
                                     .onFailure { withContext(Dispatchers.Main) { Toast.makeText(this@DesktopActivity, AppText.get(R.string.desktop_transfer_control_failed), Toast.LENGTH_LONG).show() } }
                             } }, onRetry = {
-                                val request = command(if (transfer.kind == "qq") "qq-install" else "install")
-                                if (transfer.kind == "qq" && intent.getBooleanExtra(EXTRA_OPEN_QQ, false)) pendingInstallOpen = request
+                                if (transfer.kind == "qq") {
+                                    confirmation = if (intent.getBooleanExtra(EXTRA_OPEN_QQ, false)) "qq-install-open" else "qq-install"
+                                } else command("install")
                             })
                         }
                         ManagerSection(AppText.get(R.string.qq_runtime)) {
@@ -189,7 +191,8 @@ class DesktopActivity : LocalizedActivity() {
                                     }), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
-                            Text(AppText.get(R.string.qq_version, repository.qqVersion), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(AppText.get(R.string.qq_version, state.configuration.qqVersion ?: choice.release.version),
+                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             if (state.busy || pendingOpen != null) {
                                 LinearProgressIndicator(Modifier.fillMaxWidth())
                                 Text(manager.phase, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
@@ -205,6 +208,9 @@ class DesktopActivity : LocalizedActivity() {
                                     else openQq()
                                 }, Modifier.fillMaxWidth(), enabled = enabled && manager.environmentInstalled)
                                 ManagerActionButton(AppText.get(R.string.qq_stop), { command("qq-stop") }, Modifier.fillMaxWidth(), ActionTone.STOP, enabled && (state.qqRunning || state.qqStarting))
+                                TextButton(onClick = { confirmation = "qq-install" }, enabled = enabled && manager.environmentInstalled) {
+                                    Text(AppText.get(R.string.qq_versions))
+                                }
                             }
                             Text(AppText.get(R.string.qq_open_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
@@ -269,7 +275,7 @@ class DesktopActivity : LocalizedActivity() {
                         onClear = { RuntimeService.command(this@DesktopActivity, "clear-logs", logCategory = LogCategory.DESKTOP.name); logs = "" }, shareCategory = LogCategory.DESKTOP)
                     QqPage.MORE -> {
                         ManagerSection(AppText.get(R.string.qq_management), padded = false) {
-                            ManagerSettingsRow(AppText.get(R.string.desktop_qq_update), R.drawable.ic_restart, enabled = enabled && state.configuration.qqUpdateAvailable) { confirmation = "qq-install" }
+                            ManagerSettingsRow(AppText.get(R.string.qq_versions), R.drawable.ic_restart, enabled = enabled && manager.environmentInstalled) { confirmation = "qq-install" }
                             ManagerSettingsRow(AppText.get(R.string.qq_uninstall), R.drawable.ic_settings, AppText.get(R.string.qq_uninstall_summary), enabled = enabled && (state.configuration.qqInstalled || state.configuration.qqUpdateAvailable), divider = false) { confirmation = "qq-uninstall" }
                         }
                         ManagerSection(AppText.get(R.string.qq_desktop_advanced), padded = false) {
@@ -283,20 +289,30 @@ class DesktopActivity : LocalizedActivity() {
                 }
             }
         }
-        confirmation?.let { action -> AlertDialog(onDismissRequest = { confirmation = null }, title = { Text(AppText.get(R.string.qq_title)) }, text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        confirmation?.let { action ->
+            if (action == "qq-install" || action == "qq-install-open") {
+                QqInstallDialog(repository.qqCatalog, choice, state.configuration.qqVersion, action == "qq-install-open",
+                    enabled && manager.environmentInstalled, dismiss = { confirmation = null }) { selected ->
+                    repository.saveQqChoice(selected)
+                    choice = selected
+                    confirmation = null
+                    page = QqPage.HOME
+                    val request = command("qq-install")
+                    if (action == "qq-install-open") pendingInstallOpen = request
+                }
+                return@let
+            }
+            AlertDialog(onDismissRequest = { confirmation = null }, title = { Text(AppText.get(R.string.qq_title)) }, text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(AppText.get(when (action) {
-                "qq-install", "qq-install-open" -> if (state.configuration.qqUpdateAvailable) R.string.desktop_qq_update_notice else R.string.desktop_qq_install_notice
                 "qq-initialize" -> R.string.cpolar_initialize_first
                 "qq-open" -> R.string.desktop_qq_start_notice
                 "qq-uninstall" -> R.string.qq_uninstall_notice
                 "stop" -> R.string.qq_stop_desktop_hint
                 else -> R.string.qq_repair_notice
             }))
-            if (action == "qq-install-open") Text(AppText.get(R.string.qq_install_open_hint))
         } }, confirmButton = { TextButton(onClick = {
             confirmation = null
             when (action) {
-                "qq-install-open" -> pendingInstallOpen = command("qq-install")
                 "qq-open" -> pendingOpen = command(action)
                 "qq-initialize" -> {
                     startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
@@ -305,7 +321,6 @@ class DesktopActivity : LocalizedActivity() {
                 else -> command(action)
             }
         }) { Text(AppText.get(when (action) {
-            "qq-install-open" -> if (state.configuration.qqUpdateAvailable) R.string.qq_update_open else R.string.qq_install_open
             "qq-initialize" -> R.string.qq_initialize
             else -> R.string.ui_ok
         })) } },

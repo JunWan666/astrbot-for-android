@@ -110,12 +110,13 @@ def install_compatibility():
     (ROOT / 'guest-compat').chmod(0o700)
 
 
-def install_qq():
+def install_qq(version):
     archive = ROOT / 'download.deb'
-    spec = SOURCES['qq']
+    spec, = [item for item in SOURCES['qq']['versions'] if item['version'] == version]
     assert archive.stat().st_size == spec['bytes']
     with archive.open('rb') as stream:
         assert hashlib.file_digest(stream, 'sha256').hexdigest() == spec['sha256']
+    assert subprocess.check_output(['dpkg-deb', '-f', str(archive), 'Package'], text=True).strip() == 'linuxqq'
     assert subprocess.check_output(['dpkg-deb', '-f', str(archive), 'Architecture'], text=True).strip() == 'arm64'
     assert subprocess.check_output(['dpkg-deb', '-f', str(archive), 'Version'], text=True).strip() == spec['version']
     target, staged, previous = (ROOT / name for name in ['qq', 'qq.installing', 'qq.previous'])
@@ -126,8 +127,9 @@ def install_qq():
             assert not target.is_symlink(), 'Existing QQ must be a managed directory'
             package = json.loads((target / 'opt/QQ/resources/app/package.json').read_text())
             committed = json.loads(marker.read_text()) if marker.exists() else {}
-            if (package.get('version') == spec['version'] == committed.get('version')
-                    and committed.get('archiveSHA256') == spec['sha256']):
+            if (package.get('version') == committed.get('version')
+                    and any(item['version'] == committed.get('version') and
+                            item['sha256'] == committed.get('archiveSHA256') for item in SOURCES['qq']['versions'])):
                 # The marker commits the replacement. Cleanup may have been interrupted.
                 assert package['main'] == './application.asar/app_launcher/index.js'
                 assert not (target / 'opt/QQ/resources/app/loadNapCat.js').exists()
@@ -230,7 +232,7 @@ def main():
         PENDING.unlink()
         run('apt-get', 'clean')
     elif mode == 'qq':
-        install_qq()
+        install_qq(sys.argv[2])
     else:
         raise ValueError('Unknown preparation operation')
 

@@ -444,11 +444,11 @@ class RuntimeController(private val context: Context, private val scope: Corouti
                     desktop.stop(); desktop.refresh()
                 }
                 "desktop-qq-install" -> {
-
-                    desktop.stopQq()
-                    desktopRepository.setQqDesired(false)
                     DesktopInstallStore.install(context,"qq") {
-                        desktopRepository.installQq { phase -> updateState { it.copy(phase = phase) } }
+                        desktopRepository.installQq(beforeReplace = {
+                            desktop.stopQq()
+                            desktopRepository.setQqDesired(false)
+                        }) { phase -> updateState { it.copy(phase = phase) } }
                     }
                     desktop.refresh()
                 }

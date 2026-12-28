@@ -7,7 +7,7 @@
     <string name="desktop_access_failed">无法准备桌面访问凭据，请检查存储后重试。</string>
     <string name="desktop_install_first">请先完成环境初始化；已有环境可在 Linux QQ 设置中修复内置桌面。</string>
     <string name="desktop_qq_space">原版 QQ 下载和解压需要至少 1 GiB 可用存储。</string>
-    <string name="desktop_qq_downloading">正在从腾讯官方下载原版 Linux ARM64 QQ…</string>
+    <string name="desktop_qq_downloading">正在下载原版 Linux ARM64 QQ…</string>
     <string name="desktop_download_failed">下载失败，请检查网络后重试。</string>
     <string name="desktop_integrity_failed">QQ 安装包大小或 SHA-256 校验未通过，已取消安装。</string>
     <string name="desktop_qq_unpacking">正在解压原版 QQ 并检查依赖…</string>
@@ -32,7 +32,7 @@
     <string name="desktop_hide">隐藏密码</string>
     <string name="desktop_copy_password">复制密码</string>
     <string name="desktop_copy_environment">复制终端图形环境配置</string>
-    <string name="desktop_qq_install_notice">从腾讯官网下载约 198 MiB 的原版安装包，校验并解压，安装后约占 640 MiB。是否继续？</string>
-    <string name="desktop_qq_update_notice">从腾讯官方下载约 198 MiB 安装包，校验并检查依赖后替换旧版 QQ 程序。更新前停止独立 QQ，保留登录数据；安装失败时恢复旧程序。继续更新？</string>
+    <string name="desktop_qq_install_notice">安装前会校验文件大小和 SHA-256。请预留至少 1 GiB 空间。</string>
+    <string name="desktop_qq_update_notice">文件大小和 SHA-256 校验通过后会停止并替换 QQ，保留登录数据。降级前建议备份。</string>
     <string name="desktop_qq_start_notice">启动 Linux QQ 并打开桌面，登录数据会保留。</string>
 </resources>

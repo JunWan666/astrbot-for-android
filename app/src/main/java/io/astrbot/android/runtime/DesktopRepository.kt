@@ -9,14 +9,16 @@ import io.astrbot.android.checkLocalized
 import io.astrbot.android.LocalizedStateException
 import io.astrbot.android.core.SecretRedactor
 import kotlinx.coroutines.*
-import okhttp3.OkHttpClient
 import org.json.JSONObject
 import java.io.File
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
-data class DesktopConfiguration(val installed: Boolean = false, val qqInstalled: Boolean = false, val qqUpdateAvailable: Boolean = false)
+data class DesktopConfiguration(
+    val installed: Boolean = false, val qqInstalled: Boolean = false,
+    val qqUpdateAvailable: Boolean = false, val qqVersion: String? = null
+)
 
 /** Generic Linux tools; optional library profiles refer only to files supplied by the user. */
 class DesktopRepository(private val context: Context) {
@@ -25,7 +27,22 @@ class DesktopRepository(private val context: Context) {
     private val marker get() = File(runtime.rootfs, "var/lib/astrbot-manager/desktop.json")
     private val preferences = context.getSharedPreferences("manager", Context.MODE_PRIVATE)
     private val source by lazy { context.assets.open("runtime/desktop/sources.json").bufferedReader().use { JSONObject(it.readText()) } }
-    val qqVersion: String get() = source.getJSONObject("qq").getString("version")
+    internal val qqCatalog by lazy { QqCatalog(source.getJSONObject("qq")) }
+    private val downloads = context.getSharedPreferences("qq-download", Context.MODE_PRIVATE)
+
+    internal fun qqChoice(): QqChoice {
+        val version = downloads.getString("version", null)
+        val release = qqCatalog.releases.find { it.version == version } ?: return QqChoice(qqCatalog.default, QqSource.AUTO)
+        val type = downloads.getString("source", null)
+        val selected = QqSource.entries.find { it.name == type } ?: QqSource.AUTO
+        return QqChoice(release, selected, downloads.getString("custom", null).orEmpty())
+    }
+
+    internal fun saveQqChoice(choice: QqChoice) {
+        require(choice.release in qqCatalog.releases && choice.urls().isNotEmpty())
+        downloads.edit().putString("version", choice.release.version).putString("source", choice.source.name)
+            .putString("custom", choice.custom.trim().takeIf { choice.source == QqSource.CUSTOM }).apply()
+    }
     private val compatibilityDigest by lazy {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         for (name in listOf("guest_compat.c", "proc_locks.py", "guest-compat"))
@@ -44,8 +61,8 @@ class DesktopRepository(private val context: Context) {
             } && File(runtime.rootfs, "usr/share/novnc/vnc.html").isFile
         val qqMarker = DurableFiles.read(File(directory, "qq.json"))
         val qqPresent = qqMarker?.optInt("schemaVersion") == 1 && File(directory, "qq/opt/QQ/qq").isFile
-        val qq = qqPresent && qqMarker?.optString("archiveSHA256") == source.getJSONObject("qq").getString("sha256")
-        return DesktopConfiguration(installed, qq, qqPresent && !qq)
+        val qq = qqPresent && qqCatalog.installed(qqMarker) != null
+        return DesktopConfiguration(installed, qq, qqPresent && !qq, qqMarker?.optString("version")?.takeIf { qqPresent })
     }
 
     fun desired() = preferences.getBoolean("desired_desktop", false)
@@ -187,37 +204,36 @@ class DesktopRepository(private val context: Context) {
 
     fun password(): String = File(directory, "password").readText().trim().also { require(it.length == 8) }
 
-    suspend fun installQq(progress: (String) -> Unit) = withContext(Dispatchers.IO) {
+    suspend fun installQq(beforeReplace: suspend () -> Unit, progress: (String) -> Unit) = withContext(Dispatchers.IO) {
         checkLocalized(configuration().installed) { AppText.get(R.string.desktop_install_first) }
         checkLocalized(StatFs(context.filesDir.path).availableBytes >= 1024L * 1024 * 1024) { AppText.get(R.string.desktop_qq_space) }
         prepareAssets()
-        val spec = source.getJSONObject("qq")
+        val choice = qqChoice()
+        val spec = choice.release
         val archive = File(directory, "download.deb")
         val resume = File(directory,"download-source.json")
-        if (DurableFiles.read(resume)?.optString("sha256") != spec.getString("sha256") || archive.length() > spec.getLong("bytes")) archive.delete()
-        DurableFiles.write(resume,JSONObject().put("sha256",spec.getString("sha256")))
-        val client = OkHttpClient.Builder().connectTimeout(20, TimeUnit.SECONDS).readTimeout(45, TimeUnit.SECONDS)
-            .callTimeout(15, TimeUnit.MINUTES).followRedirects(false).build()
-        try {
-            progress(AppText.get(R.string.desktop_qq_downloading))
-            DesktopDownload.download(client,spec.getString("url"),archive,spec.getLong("bytes"))
-            DesktopInstallStore.phase(DesktopInstallStage.VERIFYING)
-            val verified = archive.length() == spec.getLong("bytes") && CpolarRepository.digest(archive) == spec.getString("sha256")
-            if (!verified) archive.delete()
-            checkLocalized(verified) {
-                AppText.get(R.string.desktop_integrity_failed)
-            }
-            DesktopInstallStore.phase(DesktopInstallStage.INSTALLING)
-            progress(AppText.get(R.string.desktop_qq_unpacking))
-            checkLocalized(runInstaller("qq", 180) == 0 && configuration().qqInstalled) { AppText.get(R.string.desktop_qq_failed) }
-            archive.delete(); DurableFiles.removeRecord(resume)
-        } finally {
-            client.dispatcher.executorService.shutdown(); client.connectionPool.evictAll()
+        if (DurableFiles.read(resume)?.optString("sha256") != spec.sha256 || archive.length() > spec.bytes) {
+            if (archive.exists()) checkLocalized(archive.delete()) { AppText.get(R.string.desktop_qq_failed) }
         }
+        DurableFiles.write(resume, JSONObject().put("sha256", spec.sha256))
+        progress(AppText.get(R.string.desktop_qq_downloading))
+        DesktopDownload.fetch(choice, archive) { progress(AppText.get(R.string.qq_mirror_fallback)) }
+        DesktopInstallStore.phase(DesktopInstallStage.VERIFYING)
+        val verified = archive.length() == spec.bytes && CpolarRepository.digest(archive) == spec.sha256
+        if (!verified) { archive.delete(); DurableFiles.removeRecord(resume) }
+        checkLocalized(verified) { AppText.get(R.string.desktop_integrity_failed) }
+        DesktopInstallStore.phase(DesktopInstallStage.INSTALLING)
+        beforeReplace()
+        progress(AppText.get(R.string.desktop_qq_unpacking))
+        checkLocalized(runInstaller("qq", 180, version = spec.version) == 0 &&
+            configuration().let { it.qqInstalled && it.qqVersion == spec.version }) { AppText.get(R.string.desktop_qq_failed) }
+        archive.delete(); DurableFiles.removeRecord(resume)
     }
 
-    private suspend fun runInstaller(mode: String, seconds: Long, progress: ((String) -> Unit)? = null): Int = coroutineScope {
-        val process = runtime.processBuilder("/usr/bin/python3", "$GUEST/install.py", mode).start()
+    private suspend fun runInstaller(mode: String, seconds: Long, progress: ((String) -> Unit)? = null,
+                                     version: String? = null): Int = coroutineScope {
+        val args = listOfNotNull("/usr/bin/python3", "$GUEST/install.py", mode, version)
+        val process = runtime.processBuilder(*args.toTypedArray()).start()
         var packageTotal = 0
         val unpacked = mutableSetOf<String>()
         val configured = mutableSetOf<String>()

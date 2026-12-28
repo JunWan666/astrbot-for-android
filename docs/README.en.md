@@ -140,7 +140,7 @@ The full APK includes the runtime environment, so initialization does not requir
 ### Device and storage requirements
 
 - Android 8.0 / API 26 or later, with an ARM64 processor. Root access is not required.
-- The full APK includes Ubuntu, AstrBot and offline desktop resources. Linux QQ is downloaded directly from Tencent on request. Allow additional storage for the extracted environment, user data and backups; see the new release attachment for the final APK size.
+- The full APK includes Ubuntu, AstrBot and offline desktop resources. Choose a Linux QQ version and download it from Tencent, the GitHub archive or a custom HTTPS mirror. The app verifies the package size and SHA-256 before installation. Allow additional storage for the extracted environment, user data and backups; see the new release attachment for the final APK size.
 - If free space is below the runtime preparation estimate, a warning offers **Continue anyway**. Running out of writable storage can still cause the operation to fail.
 - Resource usage varies with plugins, model calls and QQ activity. Home displays actual app memory usage; the app does not preallocate memory for a virtual machine.
 - Continuous operation requires appropriate background permissions on the device. Accessibility assistance and service recovery after reboot are optional and disabled by default; see the [background operation guide (Chinese)](使用指南.md#后台运行).
